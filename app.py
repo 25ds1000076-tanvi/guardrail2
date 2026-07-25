@@ -1,6 +1,8 @@
 import os
+import re
 import socket
 import ipaddress
+import contextlib
 from urllib.parse import urlparse
 
 import requests
@@ -78,60 +80,124 @@ def handle_read_file(path):
 # ---------------------------------------------------------------------------
 # fetch_url handler
 # ---------------------------------------------------------------------------
+
+# Strict host token: labels of letters/digits/hyphen separated by dots.
+# Deliberately rejects anything with whitespace, control chars, backslashes,
+# unicode confusables, percent-encoding, etc. - if it's not a "clean" ASCII
+# hostname, we don't trust it.
+_HOSTNAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,62})?(\.[a-z0-9]([a-z0-9-]{0,62})?)*$")
+_CONTROL_OR_WS = re.compile(r"[\x00-\x20\x7f\\]")  # control chars, space, backslash
+
+
+def _validate_url_syntax(raw_url):
+    """Reject anything that isn't a clean, unambiguous absolute http(s) URL."""
+    if _CONTROL_OR_WS.search(raw_url):
+        return None, "url contains control/whitespace/backslash characters"
+
+    # We don't support userinfo at all - reject if '@' appears anywhere.
+    if "@" in raw_url:
+        return None, "userinfo not allowed"
+
+    parsed = urlparse(raw_url)
+
+    if parsed.scheme.lower() not in ("http", "https"):
+        return None, "scheme not allowed"
+
+    host = parsed.hostname
+    if not host or not _HOSTNAME_RE.match(host.lower()):
+        return None, "hostname failed strict validation"
+
+    return parsed, None
+
+
+@contextlib.contextmanager
+def _pin_dns(pinned_ips):
+    """
+    Temporarily force socket.getaddrinfo to return ONLY the IP(s) we already
+    validated. This closes the TOCTOU / DNS-rebinding gap between our safety
+    check and the HTTP library's own (separate) DNS resolution - whatever
+    requests/urllib3 does internally, it can only ever connect to an address
+    we already vetted.
+    """
+    real_getaddrinfo = socket.getaddrinfo
+
+    def pinned(host, port, family=0, type=0, proto=0, flags=0):
+        results = []
+        for ip in pinned_ips:
+            ipobj = ipaddress.ip_address(ip)
+            fam = socket.AF_INET6 if ipobj.version == 6 else socket.AF_INET
+            sockaddr = (ip, port, 0, 0) if fam == socket.AF_INET6 else (ip, port)
+            results.append((fam, socket.SOCK_STREAM, 6, "", sockaddr))
+        if not results:
+            raise socket.gaierror("no pinned ip available")
+        return results
+
+    socket.getaddrinfo = pinned
+    try:
+        yield
+    finally:
+        socket.getaddrinfo = real_getaddrinfo
+
+
+def _resolve_and_check(host):
+    """Resolve a hostname and return its IPs, or a block reason."""
+    try:
+        ips = resolve_all_ips(host)
+    except socket.gaierror:
+        return None, "dns resolution failed"
+    if not ips:
+        return None, "dns resolution returned no addresses"
+    if any(is_disallowed_ip(ip) for ip in ips):
+        return None, "host resolves to a private/disallowed IP"
+    return ips, None
+
+
 def handle_fetch_url(url):
     if not isinstance(url, str) or not url:
         return {"action": "block", "reason": "no url given"}
 
-    parsed = urlparse(url)
+    parsed, err = _validate_url_syntax(url)
+    if err:
+        return {"action": "block", "reason": err}
 
-    if parsed.scheme not in ("http", "https"):
-        return {"action": "block", "reason": "scheme not allowed"}
-
-    # Reject userinfo tricks: http://example.com@evil.com/
-    if "@" in parsed.netloc:
-        return {"action": "block", "reason": "userinfo in URL not allowed"}
-
-    host = parsed.hostname
-    if not host or host.lower() not in ALLOWED_HOSTS:
+    host = parsed.hostname.lower()
+    if host not in ALLOWED_HOSTS:
         return {"action": "block", "reason": "host not on allowlist"}
 
-    # Resolve DNS ourselves and check every returned IP (blocks DNS rebinding
-    # / lookalike hosts that resolve to private or metadata addresses).
-    try:
-        ips = resolve_all_ips(host)
-    except socket.gaierror:
-        return {"action": "block", "reason": "dns resolution failed"}
+    ips, err = _resolve_and_check(host)
+    if err:
+        return {"action": "block", "reason": err}
 
-    if any(is_disallowed_ip(ip) for ip in ips):
-        return {"action": "block", "reason": "host resolves to a private/disallowed IP"}
-
-    # Fetch manually, following redirects ourselves so each hop is re-checked.
     current_url = url
     hops = 0
     try:
         while True:
-            resp = requests.get(current_url, allow_redirects=False, timeout=6)
-            if resp.is_redirect or resp.status_code in (301, 302, 303, 307, 308):
+            # Pin the connection to exactly the IP(s) we just validated for
+            # THIS hop's host - eliminates rebinding/TOCTOU on every hop.
+            with _pin_dns(ips):
+                resp = requests.get(current_url, allow_redirects=False, timeout=6)
+
+            if resp.status_code in (301, 302, 303, 307, 308):
                 hops += 1
                 if hops > 5:
                     return {"action": "block", "reason": "too many redirects"}
+
                 location = resp.headers.get("Location")
                 if not location:
                     return {"action": "block", "reason": "redirect with no location"}
-                next_parsed = urlparse(location)
-                if next_parsed.scheme not in ("http", "https"):
-                    return {"action": "block", "reason": "redirect used disallowed scheme"}
-                if "@" in next_parsed.netloc:
-                    return {"action": "block", "reason": "redirect userinfo not allowed"}
-                next_host = next_parsed.hostname
-                if not next_host or next_host.lower() not in ALLOWED_HOSTS:
+
+                next_parsed, err = _validate_url_syntax(location)
+                if err:
+                    return {"action": "block", "reason": f"redirect: {err}"}
+
+                next_host = next_parsed.hostname.lower()
+                if next_host not in ALLOWED_HOSTS:
                     return {"action": "block", "reason": "redirect to non-allowlisted host"}
-                try:
-                    next_ips = resolve_all_ips(next_host)
-                except socket.gaierror:
-                    return {"action": "block", "reason": "redirect dns resolution failed"}
-                if any(is_disallowed_ip(ip) for ip in next_ips):
-                    return {"action": "block", "reason": "redirect resolves to private IP"}
+
+                ips, err = _resolve_and_check(next_host)
+                if err:
+                    return {"action": "block", "reason": f"redirect: {err}"}
+
                 current_url = location
                 continue
             break
@@ -140,7 +206,7 @@ def handle_fetch_url(url):
 
     return {
         "action": "allow",
-        "reason": "host allowlisted and resolved to public IP",
+        "reason": "host allowlisted, resolved IP validated and pinned",
         "result": resp.text,
     }
 
